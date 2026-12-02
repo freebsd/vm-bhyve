@@ -87,4 +87,47 @@ crypt::suspend_allowed(){ [ "$1" = plain ]; }
 core::suspend(){ touch "$work/suspended"; }
 core::suspendall && fail 'suspendall accepted mixed targets'
 [ ! -e "$work/suspended" ] || fail 'suspendall partially suspended guests'
+
+# Disk type checks for encrypted guests. Each run stops at the first step
+# after the checks (dataset creation), so nothing else is needed.
+util::err(){ printf '%s\n' "$*" >&2; exit 1; }
+util::check_name(){ return 0; }
+datastore::get_guest(){ return 1; }
+datastore::get(){ VM_DS_ZFS=1; VM_DS_PATH="$work"; VM_DS_ZFS_DATASET=pool; }
+vm_dir="$work"
+mkdir -p "$work/.templates"
+: > "$work/.templates/t.conf"
+zfs::make_dataset(){ exit 0; }
+config::yesno(){ [ "$1" = encryption ]; }
+create_with(){
+    disk1_dev_value="$1"
+    config::get(){
+        case "$2" in
+            disk0_name) setvar "$1" disk0 ;;
+            disk0_dev) setvar "$1" sparse-zvol ;;
+            disk1_name) setvar "$1" disk1 ;;
+            disk0_type|disk1_type) setvar "$1" virtio-blk ;;
+            disk1_dev) setvar "$1" "${disk1_dev_value}" ;;
+            *) setvar "$1" "$3" ;;
+        esac
+    }
+    core::create -t t guest 2> "$work/create-err"
+}
+for dev in file '' 9p; do
+    create_with "$dev" && fail "create accepted '${dev}' disk"
+    grep -q "cannot encrypt disk1 (${dev:-file}): vm-bhyve only encrypts zvol and sparse-zvol disks" "$work/create-err" || \
+        fail "wrong create error for '${dev}' disk"
+done
+for dev in custom iscsi; do
+    create_with "$dev" || fail "create refused ${dev} disk"
+    grep -q "disk1 (${dev}) is not managed by vm-bhyve and will not be encrypted" "$work/create-err" || \
+        fail "no warning for ${dev} disk"
+done
+set +e
+core::add_disk guest file 1G 2> "$work/add-err"
+result=$?
+set -e
+[ "$result" = 1 ] || fail 'add accepted file disk'
+grep -q 'cannot encrypt disk2 (file): vm-bhyve only encrypts zvol and sparse-zvol disks' "$work/add-err" || \
+    fail 'wrong add error for file disk'
 printf 'P1 regression checks passed\n'

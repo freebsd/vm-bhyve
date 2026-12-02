@@ -185,9 +185,15 @@ core::create()(
         [ "${VM_DS_ZFS}" = "1" ] || util::err "encryption requires a ZFS datastore"
 
         while [ -n "${_disk}" ]; do
+            # vm-bhyve only creates (and so can only encrypt) zvol and sparse-zvol disks.
+            # custom and iscsi disks are supplied by the user and pass through
+            # unencrypted. file disks would be created as plaintext in the guest dataset.
             case "${_disk_dev}" in
-                zvol|sparse-zvol|custom|iscsi) ;;
-                *) util::err "encrypted guests require zvol or sparse-zvol disks (disk${_num}_dev)" ;;
+                zvol|sparse-zvol) ;;
+                custom|iscsi)
+                    util::warn "disk${_num} (${_disk_dev}) is not managed by vm-bhyve and will not be encrypted"
+                    ;;
+                *) util::err "cannot encrypt disk${_num} (${_disk_dev:-file}): vm-bhyve only encrypts zvol and sparse-zvol disks" ;;
             esac
 
             _num=$((_num + 1))
@@ -573,17 +579,6 @@ core::add_disk()(
     config::load "${VM_DS_PATH}/${_name}/${_name}.conf"
     config::get "_zfs_opts" "zfs_zvol_opts"
 
-    # new zvols on an encrypted guest use the existing guest key
-    if crypt::enabled; then
-        crypt::creation_begin
-        case "${_device}" in
-            zvol|sparse-zvol) ;;
-            *) util::err "encrypted guests require zvol or sparse-zvol disks (use -t zvol|sparse-zvol)" ;;
-        esac
-
-        crypt::key_uri "_key_uri" "${_name}"
-    fi
-
     while true; do
         config::get "_curr" "disk${_num}_name"
         [ -z "${_curr}" ] && break
@@ -592,6 +587,18 @@ core::add_disk()(
     done
 
     [ -z "${_emulation}" ] && util::err "failed to get emulation type of the existing guest disks"
+
+    # new zvols on an encrypted guest use the existing guest key.
+    # vm-bhyve can only encrypt the zvols it creates
+    if crypt::enabled; then
+        crypt::creation_begin
+        case "${_device}" in
+            zvol|sparse-zvol) ;;
+            *) util::err "cannot encrypt disk${_num} (${_device}): vm-bhyve only encrypts zvol and sparse-zvol disks" ;;
+        esac
+
+        crypt::key_uri "_key_uri" "${_name}"
+    fi
 
     # create the disk first, then update config if no problems
     case "${_device}" in

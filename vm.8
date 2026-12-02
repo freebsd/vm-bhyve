@@ -342,7 +342,10 @@ and
 .Sy iscsi
 disks are not managed by
 .Nm
-and are not encrypted.
+and are not encrypted;
+.Nm
+.Cm create
+prints a warning for each of them.
 .Pp
 Each guest has its own randomly generated key, which is shared by all of its
 ZVOLs.
