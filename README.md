@@ -357,7 +357,7 @@ Suspend is refused for encrypted guests because saved memory would be unencrypte
 `suspendall` refuses all targets if any is encrypted.
 The key is loaded when the guest starts and unloaded when it stops. Set `encryption_keep_loaded="yes"`
 to keep it loaded. `vm migrate`, `vm clone` and `vm image create` don't support encrypted guests yet.
-See the ENCRYPTION section of the man page for details.
+See the DISK ENCRYPTION section of the man page for details.
 
 ## Windows Support
 

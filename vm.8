@@ -321,8 +321,8 @@ However,
 .Nm
 is now able to handle situations where the dataset mountpoint does not match
 the dataset name.
-.\" ============ ENCRYPTION =============
-.Sh ENCRYPTION
+.\" ============ DISK ENCRYPTION =============
+.Sh DISK ENCRYPTION
 Guests on a ZFS datastore can have their ZVOL disks encrypted using ZFS native
 encryption.
 Create the guest with
@@ -847,7 +847,7 @@ This is the same as setting
 .Sy encryption="yes"
 in the template.
 See
-.Sx ENCRYPTION .
+.Sx DISK ENCRYPTION .
 .It Fl C
 Enable cloud-init support for this guest.
 .It Fl k Ar pubkey-file
@@ -1989,7 +1989,7 @@ specified in a template or by using
 .Nm
 .Cm create Fl e .
 See
-.Sx ENCRYPTION .
+.Sx DISK ENCRYPTION .
 .It encryption_key
 Location of the encryption key for this guest.
 Only
