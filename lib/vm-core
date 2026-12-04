@@ -126,17 +126,20 @@ core::list(){
 # @param optional string (-s) _size guest size (default = 20G)
 # @param string _name the name of the guest to create
 #
-core::create(){
+# Run in a subshell so EXIT cleanup runs on return or failure without
+# changing the caller's traps or shell state.
+core::create()(
     local _name _opt _size _vmdir _disk _disk_dev _num=0
     local _zfs_opts _disk_size _template="default" _ds="default" _ds_path _img _cpu _memory _uuid
     local _enable_cloud_init _cloud_init_dir _ssh_public_keys _ssh_public_key _ssh_key_file _network_config _mac
-    local _user_data_file
+    local _user_data_file _encrypt _key_uri
     local _network_config_interface _network_config_ipaddress _network_config_gateway4 \
           _network_config_gateway6 _network_config_nameservers _network_config_searchdomains \
           _network_config_hostname
 
-    while getopts d:t:s:i:c:m:Ck:n:u: _opt ; do
+    while getopts d:t:s:i:c:m:Ck:n:u:e _opt ; do
         case $_opt in
+            e) _encrypt="1" ;;
             t) _template=${OPTARG} ;;
             s) _size=${OPTARG} ;;
             d) _ds=${OPTARG} ;;
@@ -174,6 +177,34 @@ core::create(){
 
     # make sure template has a disk before we start creating anything
     [ -z "${_disk}" ] && util::err "template is missing disk0_name specification"
+
+    # encryption only works for zvols, so check every disk now
+    crypt::enabled && _encrypt="1"
+
+    if [ -n "${_encrypt}" ]; then
+        [ "${VM_DS_ZFS}" = "1" ] || util::err "encryption requires a ZFS datastore"
+
+        while [ -n "${_disk}" ]; do
+            # vm-bhyve only creates (and so can only encrypt) zvol and sparse-zvol disks.
+            # custom and iscsi disks are supplied by the user and pass through
+            # unencrypted. file disks would be created as plaintext in the guest dataset.
+            case "${_disk_dev}" in
+                zvol|sparse-zvol) ;;
+                custom|iscsi)
+                    util::warn "disk${_num} (${_disk_dev}) is not managed by vm-bhyve and will not be encrypted"
+                    ;;
+                *) util::err "cannot encrypt disk${_num} (${_disk_dev:-file}): vm-bhyve only encrypts zvol and sparse-zvol disks" ;;
+            esac
+
+            _num=$((_num + 1))
+            config::get "_disk" "disk${_num}_name"
+            config::get "_disk_dev" "disk${_num}_dev"
+        done
+
+        _num=0
+        config::get "_disk" "disk0_name"
+        config::get "_disk_dev" "disk0_dev"
+    fi
 
     # get ssh public key for cloud-init from file
     if [ -n "${_ssh_key_file}" ]; then
@@ -217,6 +248,14 @@ core::create(){
     # get any zvol options
     config::get "_zfs_opts" "zfs_zvol_opts"
 
+    # create the encryption key before any disks
+    if [ -n "${_encrypt}" ]; then
+        crypt::creation_begin
+        config::set "${_name}" "encryption" "yes"
+        crypt::key_uri "_key_uri" "${_name}"
+        crypt::generate "${_key_uri}" || util::err "${VM_CRYPT_ERROR}"
+    fi
+
     # generate mac address - it's saved in _mac variable
     vm::generate_static_mac
 
@@ -230,11 +269,11 @@ core::create(){
     while [ -n "${_disk}" ]; do
         case "${_disk_dev}" in
             zvol)
-                zfs::make_zvol "${VM_DS_ZFS_DATASET}/${_name}/${_disk}" "${_disk_size}" "0" "${_zfs_opts}"
+                zfs::make_zvol "${VM_DS_ZFS_DATASET}/${_name}/${_disk}" "${_disk_size}" "0" "${_zfs_opts}" "${_key_uri}"
                 [ $_num -eq 0 ] && [ ! -z "$_img" ] && core::write_img "/dev/zvol/${VM_DS_ZFS_DATASET}/${_name}/${_disk}" "${_img}" "${_disk_dev}" "${_disk_size}"
                 ;;
             sparse-zvol)
-                zfs::make_zvol "${VM_DS_ZFS_DATASET}/${_name}/${_disk}" "${_disk_size}" "1" "${_zfs_opts}"
+                zfs::make_zvol "${VM_DS_ZFS_DATASET}/${_name}/${_disk}" "${_disk_size}" "1" "${_zfs_opts}" "${_key_uri}"
                 [ $_num -eq 0 ] && [ ! -z "$_img" ] && core::write_img "/dev/zvol/${VM_DS_ZFS_DATASET}/${_name}/${_disk}" "${_img}" "${_disk_dev}" "${_disk_size}"
                 ;;
             custom)
@@ -266,7 +305,7 @@ core::create(){
     fi
 
     exit 0
-}
+)
 
 core::create_cloud_init(){
     local _cloud_init_dir _hostname
@@ -524,11 +563,13 @@ core::add(){
 # @param string _device type of device file|zvol|sparse-zvol
 # @param string _size size of the disk to create
 #
-core::add_disk(){
+# Run in a subshell so EXIT cleanup runs on return or failure without
+# changing the caller's traps or shell state.
+core::add_disk()(
     local _name="$1"
     local _device="$2"
     local _size="$3"
-    local _num=0 _curr _diskname _emulation _zfs_opts
+    local _num=0 _curr _diskname _emulation _zfs_opts _key_uri
 
     : ${_device:=file}
 
@@ -547,14 +588,26 @@ core::add_disk(){
 
     [ -z "${_emulation}" ] && util::err "failed to get emulation type of the existing guest disks"
 
+    # new zvols on an encrypted guest use the existing guest key.
+    # vm-bhyve can only encrypt the zvols it creates
+    if crypt::enabled; then
+        crypt::creation_begin
+        case "${_device}" in
+            zvol|sparse-zvol) ;;
+            *) util::err "cannot encrypt disk${_num} (${_device}): vm-bhyve only encrypts zvol and sparse-zvol disks" ;;
+        esac
+
+        crypt::key_uri "_key_uri" "${_name}"
+    fi
+
     # create the disk first, then update config if no problems
     case "${_device}" in
         zvol)
-            zfs::make_zvol "${VM_DS_ZFS_DATASET}/${_name}/disk${_num}" "${_size}" "0" "${_zfs_opts}"
+            zfs::make_zvol "${VM_DS_ZFS_DATASET}/${_name}/disk${_num}" "${_size}" "0" "${_zfs_opts}" "${_key_uri}"
             _diskname="disk${_num}"
             ;;
         sparse-zvol)
-            zfs::make_zvol "${VM_DS_ZFS_DATASET}/${_name}/disk${_num}" "${_size}" "1" "${_zfs_opts}"
+            zfs::make_zvol "${VM_DS_ZFS_DATASET}/${_name}/disk${_num}" "${_size}" "1" "${_zfs_opts}" "${_key_uri}"
             _diskname="disk${_num}"
             ;;
         file)
@@ -572,7 +625,9 @@ core::add_disk(){
     config::set "${_name}" "disk${_num}_type" "${_emulation}" "1"
     config::set "${_name}" "disk${_num}_dev" "${_device}" "1"
     [ $? -eq 0 ] || util::err "disk image created but errors while updating guest configuration"
-}
+
+    # A newly added disk is not hot-attached; unload only that new volume.
+)
 
 # add network interface to guest
 #
@@ -735,6 +790,11 @@ core::suspendall()
     # get a list of running bhyve instances
     _running=$(pgrep -lf 'bhyve:' | cut -d" " -f3 | tr '\n' ' ')
     [ -z "${_running}" ] && return 0
+
+    # Preflight every target before suspending any guest or waiting for it.
+    for _curr in ${_running}; do
+        crypt::suspend_allowed "${_curr}" || return 1
+    done
 
     # do we have any guests to stop in order
     if [ -z "${VM_OPT_FORCE}" -a -n "${vm_list}" ]; then
@@ -903,6 +963,19 @@ core::__start(){
         return 1
     fi
 
+    # check the encryption key now so any problem is reported to the user.
+    # the key is only loaded by vm::run, which also unloads it when it exits.
+    # loading it here would leave it loaded if vm::run never starts, for
+    # example when the tmux session can't be created
+    if crypt::enabled; then
+        echo "  * checking encryption key"
+
+        if ! crypt::verify "${_name}"; then
+            echo "  ! ${VM_CRYPT_ERROR}"
+            return 1
+        fi
+    fi
+
     if util::check_bhyve_suspend >/dev/null 2>&1 && vm::has_saved_state "${_name}"; then
         echo "  * found saved vm state, resuming..."
     else
@@ -998,9 +1071,15 @@ core::suspend(){
 
     [ -z "${_name}" ] && help::show "suspend" 1
 
+    for _name in "$@"; do
+        crypt::suspend_allowed "${_name}" || return 1
+    done
+    _name="$1"
+
     datastore::get_guest "${_name}" || util::err "${_name} doesn't appear to be a valid virtual machine"
 
     while [ -n "${_name}" ]; do
+        datastore::get_guest "${_name}" || return 1
         if [ ! -e "/dev/vmm/${_name}" ]; then
             util::warn "${_name} doesn't appear to be a running virtual machine"
         else
@@ -1078,7 +1157,7 @@ core::poweroff(){
 # @param string _name name of the guest
 #
 core::destroy(){
-    local _name
+    local _name _key_uri _key_default
 
     cmd::parse_args "$@"
     shift $?
@@ -1102,8 +1181,22 @@ core::destroy(){
         util::confirm "Are you sure you want to completely remove this virtual machine" || exit 0
     fi
 
+    # get key location while we still have the guest configuration
+    config::load "${VM_DS_PATH}/${_name}/${_name}.conf"
+
+    if crypt::enabled; then
+        crypt::key_uri "_key_uri" "${_name}" && _key_default="1"
+    fi
+
     [ -n "${VM_DS_ZFS_DATASET}" ] && zfs::destroy_dataset "${VM_DS_ZFS_DATASET:?}/${_name:?}"
     [ -e "${VM_DS_PATH}/${_name}" ] && rm -R "${VM_DS_PATH:?}/${_name:?}"
+
+    # only remove keys we manage. a key given in encryption_key belongs to the user
+    if [ -n "${_key_default}" ]; then
+        crypt::remove "${_key_uri}" || util::warn "${VM_CRYPT_ERROR}"
+    elif [ -n "${_key_uri}" ]; then
+        echo "NOTICE: encryption key ${_key_uri} has not been removed"
+    fi
 
     exit 0
 }
@@ -1152,10 +1245,12 @@ core::discard(){
 # @param string _old the existing guest name
 # @param string _new the new guest name
 #
-core::rename(){
+# Run in a subshell so the EXIT trap that removes a prepared key runs on
+# failure without changing the caller's traps or shell state.
+core::rename()(
     local _old="$1"
     local _new="$2"
-    local _mv_failed
+    local _mv_failed _key_old _key_new _key_managed
 
     [ -z "${_old}" -o -z "${_new}" ] && help::show "rename" 1
     util::check_name "${_new}" || util::err "invalid virtual machine name - '${_name}'"
@@ -1166,6 +1261,27 @@ core::rename(){
     # confirm guest stopped
     vm::confirm_stopped "${_old}" || exit 1
 
+    # a key in the default location is named after the guest. check it and
+    # make it available under the new name before renaming anything, so a
+    # key that already exists under the new name stops us with the guest
+    # untouched. the old name is only removed once the rename is done
+    config::load "${VM_DS_PATH}/${_old}/${_old}.conf"
+
+    # a key set with encryption_key keeps its location and is left alone
+    if crypt::enabled && crypt::key_uri "_key_old" "${_old}"; then
+        _key_managed="1"
+        crypt::default_uri "_key_new" "${_new}"
+        crypt::check "${_key_old}" || util::err "${VM_CRYPT_ERROR}"
+        crypt::exists "${_key_new}" && util::err "encryption key ${_key_new} already exists"
+        crypt::link "${_key_old}" "${_key_new}" || util::err "${VM_CRYPT_ERROR}"
+
+        # until the guest has been renamed, a failure leaves it under the old
+        # name, so the new key name can go. after that, keep both names so
+        # whatever state the guest is left in still has a usable key
+        VM_RENAME_KEY_CLEANUP="${_key_new}"
+        trap '[ -n "${VM_RENAME_KEY_CLEANUP}" ] && crypt::remove "${VM_RENAME_KEY_CLEANUP}"' EXIT
+    fi
+
     # rename zfs dataset
     zfs::rename_dataset "${_old}" "${_new}"
 
@@ -1175,9 +1291,18 @@ core::rename(){
         [ $? -eq 0 ] || util::err "failed to rename guest directory"
     fi
 
+    # the guest has moved, keep both key names from here on
+    VM_RENAME_KEY_CLEANUP=""
+
     # rename config file
     mv "${VM_DS_PATH}/${_new}/${_old}.conf" "${VM_DS_PATH}/${_new}/${_new}.conf" >/dev/null 2>&1
-    [ $? -eq 0 ] || util::err "changed guest directory but failed to rename configuration file"
+    [ $? -eq 0 ] || util::err "changed guest directory but failed to rename configuration file${_key_managed:+. the encryption key is available as both ${_key_old} and ${_key_new}}"
+
+    # the guest now uses the new key name
+    if [ -n "${_key_managed}" ]; then
+        crypt::remove "${_key_old}" || \
+            util::warn "renamed guest, but ${VM_CRYPT_ERROR}. the old key is no longer used and can be removed"
+    fi
 
     # rename saved vm state file
     _mv_failed=0
@@ -1189,7 +1314,7 @@ core::rename(){
         done
     )
     [ "${_mv_failed}" -eq 0 ] || util::err "changed guest directory but failed to rename saved vm state file"
-}
+)
 
 # 'vm console'
 # connect to the console (nmdm) of the specified guest
