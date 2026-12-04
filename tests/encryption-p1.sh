@@ -4,6 +4,7 @@ set -e
 . ./lib/vm-crypt
 
 fail(){ printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+setvar(){ eval "$1=\$2"; }
 util::warn(){ printf '%s\n' "$*" >&2; }
 config::yesno(){ return 1; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/vm-crypt-test.XXXXXXXX")
@@ -33,6 +34,18 @@ crypt::__publish_key "$work/key" || fail 'publication failed'
 cp "$work/key" "$work/original"
 crypt::__publish_key "$work/key" && fail 'overwrote existing key'
 cmp "$work/key" "$work/original" || fail 'existing key changed'
+# rename links the key to its new name; that must never replace anything.
+crypt::__safe_directory(){ return 0; }
+crypt::__file_link "file://$work/key" "file://$work/linked" || fail 'link failed'
+cmp "$work/key" "$work/linked" || fail 'linked key differs'
+crypt::__file_link "file://$work/key" "file://$work/linked" && fail 'link replaced existing key'
+ln -s "$work/link-target" "$work/link-symlink"
+crypt::__file_link "file://$work/key" "file://$work/link-symlink" && fail 'link replaced dangling symlink'
+[ ! -e "$work/link-target" ] || fail 'link wrote through symlink'
+unset -f crypt::__safe_directory
+. ./lib/vm-crypt
+crypt::__file_check(){ return 0; }
+
 ln -s "$work/missing" "$work/symlink"
 crypt::__publish_key "$work/symlink" && fail 'followed dangling symlink'
 [ ! -e "$work/missing" ] || fail 'wrote through symlink'

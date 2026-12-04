@@ -374,11 +374,12 @@ separate GELI encrypted or removable file system.
 A key stored on the same disks as the guest does not protect the data if those
 disks are stolen.
 .Pp
-The key is loaded by
 .Nm
 .Cm start
-and unloaded once the guest stops, including after a shutdown from inside the
-guest.
+checks the key, so a missing, unsafe or wrong key is reported in the
+terminal.
+The key is then loaded when the guest starts, and unloaded once the guest
+stops, including after a shutdown from inside the guest.
 Suspend is refused for encrypted guests because saved guest memory would be
 written to the unencrypted guest dataset.
 The suspendall command refuses the entire operation if any target is encrypted.

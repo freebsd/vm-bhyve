@@ -48,10 +48,11 @@ vm::run(){
     config::get "_slot" "start_slot" "4"
     config::get "_install_slot" "install_slot" "3"
 
-    # unload encryption keys whenever we exit from here on, including on fatal errors.
-    # keys are normally loaded by core::__start, but load here as well in case they
-    # have been unloaded since. guest reboots stay in the loop below, so keys
-    # remain loaded until the guest actually stops
+    # load encryption keys, and unload them whenever we exit from here on,
+    # including on fatal errors. the trap goes in first so a partial load is
+    # cleaned up too. core::__start only checks the key, so nothing is loaded
+    # unless this process is running to unload it. guest reboots stay in the
+    # loop below, so keys remain loaded until the guest actually stops
     if crypt::enabled; then
         trap "vm::unload_keys '${_name}'" EXIT
 

@@ -963,16 +963,15 @@ core::__start(){
         return 1
     fi
 
-    # load encryption keys now so any problem is reported to the user.
-    # vm::run unloads them again once the guest stops
+    # check the encryption key now so any problem is reported to the user.
+    # the key is only loaded by vm::run, which also unloads it when it exits.
+    # loading it here would leave it loaded if vm::run never starts, for
+    # example when the tmux session can't be created
     if crypt::enabled; then
-        echo "  * loading encryption keys"
+        echo "  * checking encryption key"
 
-        if ! crypt::load "${_name}"; then
+        if ! crypt::verify "${_name}"; then
             echo "  ! ${VM_CRYPT_ERROR}"
-
-            # don't leave keys loaded for any disks that did succeed
-            crypt::unload "${_name}" || echo "  ! ${VM_CRYPT_ERROR}"
             return 1
         fi
     fi
@@ -1246,10 +1245,12 @@ core::discard(){
 # @param string _old the existing guest name
 # @param string _new the new guest name
 #
-core::rename(){
+# Run in a subshell so the EXIT trap that removes a prepared key runs on
+# failure without changing the caller's traps or shell state.
+core::rename()(
     local _old="$1"
     local _new="$2"
-    local _mv_failed _key_old _key_new
+    local _mv_failed _key_old _key_new _key_managed
 
     [ -z "${_old}" -o -z "${_new}" ] && help::show "rename" 1
     util::check_name "${_new}" || util::err "invalid virtual machine name - '${_name}'"
@@ -1260,6 +1261,27 @@ core::rename(){
     # confirm guest stopped
     vm::confirm_stopped "${_old}" || exit 1
 
+    # a key in the default location is named after the guest. check it and
+    # make it available under the new name before renaming anything, so a
+    # key that already exists under the new name stops us with the guest
+    # untouched. the old name is only removed once the rename is done
+    config::load "${VM_DS_PATH}/${_old}/${_old}.conf"
+
+    # a key set with encryption_key keeps its location and is left alone
+    if crypt::enabled && crypt::key_uri "_key_old" "${_old}"; then
+        _key_managed="1"
+        crypt::default_uri "_key_new" "${_new}"
+        crypt::check "${_key_old}" || util::err "${VM_CRYPT_ERROR}"
+        crypt::exists "${_key_new}" && util::err "encryption key ${_key_new} already exists"
+        crypt::link "${_key_old}" "${_key_new}" || util::err "${VM_CRYPT_ERROR}"
+
+        # until the guest has been renamed, a failure leaves it under the old
+        # name, so the new key name can go. after that, keep both names so
+        # whatever state the guest is left in still has a usable key
+        VM_RENAME_KEY_CLEANUP="${_key_new}"
+        trap '[ -n "${VM_RENAME_KEY_CLEANUP}" ] && crypt::remove "${VM_RENAME_KEY_CLEANUP}"' EXIT
+    fi
+
     # rename zfs dataset
     zfs::rename_dataset "${_old}" "${_new}"
 
@@ -1269,17 +1291,17 @@ core::rename(){
         [ $? -eq 0 ] || util::err "failed to rename guest directory"
     fi
 
+    # the guest has moved, keep both key names from here on
+    VM_RENAME_KEY_CLEANUP=""
+
     # rename config file
     mv "${VM_DS_PATH}/${_new}/${_old}.conf" "${VM_DS_PATH}/${_new}/${_new}.conf" >/dev/null 2>&1
-    [ $? -eq 0 ] || util::err "changed guest directory but failed to rename configuration file"
+    [ $? -eq 0 ] || util::err "changed guest directory but failed to rename configuration file${_key_managed:+. the encryption key is available as both ${_key_old} and ${_key_new}}"
 
-    # move the key if it's in the default location, which is based on guest name
-    config::load "${VM_DS_PATH}/${_new}/${_new}.conf"
-
-    if crypt::enabled && crypt::key_uri "_key_new" "${_new}"; then
-        crypt::default_uri "_key_old" "${_old}"
-        crypt::move "${_key_old}" "${_key_new}" || \
-            util::err "renamed guest but ${VM_CRYPT_ERROR}. move the key manually or the guest will not start"
+    # the guest now uses the new key name
+    if [ -n "${_key_managed}" ]; then
+        crypt::remove "${_key_old}" || \
+            util::warn "renamed guest, but ${VM_CRYPT_ERROR}. the old key is no longer used and can be removed"
     fi
 
     # rename saved vm state file
@@ -1292,7 +1314,7 @@ core::rename(){
         done
     )
     [ "${_mv_failed}" -eq 0 ] || util::err "changed guest directory but failed to rename saved vm state file"
-}
+)
 
 # 'vm console'
 # connect to the console (nmdm) of the specified guest

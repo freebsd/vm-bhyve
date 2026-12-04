@@ -345,7 +345,7 @@ key, which is created with the guest. All guest disks must be `zvol` or `sparse-
     # vm start encrypted-vm
     Starting encrypted-vm
       * found guest in /zroot/vm/encrypted-vm
-      * loading encryption keys
+      * checking encryption key
       * booting...
 
 Keys are stored in `/var/db/vm-bhyve/keys/<name>.key` by default (mode 0400, directory 0700). You can
