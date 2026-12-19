@@ -244,6 +244,14 @@ utility automatically creates a
 device for each virtual switch and assigns virtual machine
 .Xr tap 4
 interfaces dynamically.
+Alternatively, an interface can use the
+.Xr bhyve 8
+.Pa slirp
+user-mode network backend, which requires no host network configuration
+and provides NAT and DHCP/DNS to the guest.
+The slirp backend is available on
+.Fx 15.2-RELEASE
+and later.
 .Pp
 All configuration for virtual machines is stored in a simple rc style
 configuration file.
@@ -763,6 +771,11 @@ Requires
 Specify network configuration for cloud-init.
 Requires
 .Fl C .
+.Pp
+When the guest uses the slirp backend, static network configuration must use
+the slirp subnet and gateway, or DHCP should be used instead.
+Slirp does not provide IPv6 service, so IPv6 DHCP/RA defaults are omitted
+from the generated network configuration.
 .El
 .It Cm destroy Ar name
 Removes the specified virtual machine from the system, deleting all associated
@@ -1528,6 +1541,64 @@ you may not need the interface connected to a virtual switch.
 See the
 .Sy network0_device
 configuration option.
+.It network0_backend
+Select the network backend for interface 0.
+An empty value or
+.Sy tap
+uses the normal virtual switch and
+.Xr tap 4
+behaviour.
+.Sy slirp
+uses the
+.Xr bhyve 8
+user-mode slirp backend, which provides a NATed network and DHCP/DNS service
+without requiring a host switch or tap interface.
+Using slirp requires
+.Fx 15.2-RELEASE
+or later with bhyve slirp support, and the
+.Sy libslirp
+package installed via
+.Pa net/libslirp
+(usually
+.Li pkg install libslirp ) .
+If the package is missing, vm-bhyve reports an error when starting a guest
+with a slirp interface.
+When using slirp,
+.Sy network0_switch ,
+.Sy network0_device ,
+.Sy network0_name
+and
+.Sy network0_span
+must not be set.
+Each slirp interface is isolated from other guests.
+.It network0_slirp_open
+Controls whether the slirp backend allows outbound connections through NAT.
+The default is
+.Sy yes .
+Set to
+.Sy no
+to run the slirp backend in restricted mode, for example when only host
+forwarding is required.
+.It network0_slirp_hostfwd
+A space- or semicolon-separated list of host forwarding rules for the slirp
+backend.
+Each rule has the form
+.Sy proto:hostaddr:hostport-guestaddr:guestport ,
+where
+.Sy proto
+is
+.Sy tcp
+or
+.Sy udp ,
+and
+.Sy hostaddr
+or
+.Sy guestaddr
+may be empty.
+An empty guest address forwards to the first DHCP-assigned guest address.
+.It network0_slirp_mtu
+The MTU for the slirp backend.
+If not specified, bhyve's default slirp MTU is used.
 .It network0_device
 Normally vm-bhyve will create a
 .Xr tap 4
@@ -1541,12 +1612,17 @@ This option allows you to specify a mac address to use for this interface.
 If not provided,
 .Xr bhyve 8
 will generate a mac address.
+For slirp interfaces, vm-bhyve generates and persists a fixed MAC address
+so cloud-init network configuration, which matches the interface by MAC,
+continues to apply after restarts.
+The slirp backend does not currently provide IPv6 service.
 .It network0_span
 Set this option to
 .Sy yes
 to instruct vm-bhyve to add the virtual network interface to the switch as a
 span port on the bridge.
 The default is to add the port to the switch as an ordinary bridge member.
+This option cannot be used with the slirp backend.
 .It disk0_type
 The emulation type for the first virtual disk.
 At least one virtual disk is required.

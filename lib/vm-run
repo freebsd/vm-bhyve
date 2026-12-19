@@ -2,6 +2,50 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # SPDX-FileCopyrightText: 2016 Matt Churchyard <churchers@gmail.com>
 
+# validate network backend configuration for a guest
+#
+# @param string _err_var variable to put error message into
+# @return 0 if valid
+#
+vm::validate_networks(){
+    local _err_var="$1"
+    local _num=0 _type _backend _err _found_slirp
+
+    while true; do
+        config::get "_type" "network${_num}_type"
+        config::get "_backend" "network${_num}_backend"
+        [ -z "${_type}" -a -z "${_backend}" ] && break
+
+        case "${_backend}" in
+            ""|tap)
+                if [ -z "${_type}" ]; then
+                    setvar "${_err_var}" "network${_num}_type is required for network backend '${_backend:-tap}'"
+                    return 1
+                fi
+                ;;
+            slirp)
+                _found_slirp="1"
+                if ! slirp::validate "${_num}" "_err"; then
+                    setvar "${_err_var}" "${_err}"
+                    return 1
+                fi
+                ;;
+            *)
+                setvar "${_err_var}" "unknown network backend '${_backend}' on interface ${_num}"
+                return 1
+                ;;
+        esac
+        _num=$((_num + 1))
+    done
+
+    if [ -n "${_found_slirp}" ] && ! slirp::supported "_err"; then
+        setvar "${_err_var}" "${_err}"
+        return 1
+    fi
+
+    return 0
+}
+
 # 'vm _run'
 # run a virtual machine
 # this is the background process that does all the work
@@ -16,7 +60,7 @@ vm::run(){
     local _guest_support _uefi _firmware _uuid _debug _hostbridge _fwcfg _loader
     local _opts _devices _slot _bus=0 _maxslots=31 _install_slot _func=0 _taplist _exit _passdev
     local _com _comports _comstring _logpath="/dev/null" _run=1
-    local _bhyve_options _action
+    local _bhyve_options _action _net_err
 
     cmd::parse_args "$@"
     shift $?
@@ -28,11 +72,6 @@ vm::run(){
 
     # bail out immediately if guest running
     vm::confirm_stopped "${_name}" "1" || exit 10
-
-    if [ -d "${VM_DS_PATH}/${_name}/.cloud-init" ] && [ ! -f "${VM_DS_PATH}/${_name}/seed.iso" ]; then
-      makefs -t cd9660 -o R,L=cidata "${VM_DS_PATH}/${_name}/seed.iso" "${VM_DS_PATH}/${_name}/.cloud-init" || util::err "Can't write seed.iso for cloud-init"
-      util::log "guest" "${_name}" "created ${VM_DS_PATH}/${_name}/seed.iso for cloud-init"
-    fi
 
     config::load "${VM_DS_PATH}/${_name}/${_name}.conf"
     config::get "_memory" "memory"
@@ -74,6 +113,17 @@ vm::run(){
     if [ -z "${_loader}" -o -z "${_cpu}" -o -z "${_memory}" ]; then
         util::log "guest" "${_name}" "fatal; unable to start - missing required configuration"
         exit 15
+    fi
+
+    # validate network configuration before creating any devices or files
+    if ! vm::validate_networks "_net_err"; then
+        util::log "guest" "${_name}" "fatal; ${_net_err}"
+        exit 15
+    fi
+
+    if [ -d "${VM_DS_PATH}/${_name}/.cloud-init" ] && [ ! -f "${VM_DS_PATH}/${_name}/seed.iso" ]; then
+      makefs -t cd9660 -o R,L=cidata "${VM_DS_PATH}/${_name}/seed.iso" "${VM_DS_PATH}/${_name}/.cloud-init" || util::err "Can't write seed.iso for cloud-init"
+      util::log "guest" "${_name}" "created ${VM_DS_PATH}/${_name}/seed.iso for cloud-init"
     fi
 
     # check ug
@@ -682,7 +732,7 @@ vm::bhyve_device_disks(){
 # @modifies _devices _slot _bus _taplist _func
 #
 vm::bhyve_device_networking(){
-    local _emulation _num=0
+    local _emulation _num=0 _backend
 
     while true; do
         config::get "_emulation" "network${_num}_type"
@@ -699,7 +749,15 @@ vm::bhyve_device_networking(){
 	    _maxslots=32
         fi
 
-        switch::provision
+        config::get "_backend" "network${_num}_backend"
+        case "${_backend}" in
+            ""|tap) switch::provision ;;
+            slirp)  slirp::provision ;;
+            *)
+                util::log "guest" "${_name}" "fatal; unknown network backend '${_backend}'"
+                exit 15
+                ;;
+        esac
         _num=$((_num + 1))
     done
 

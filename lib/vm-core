@@ -133,7 +133,7 @@ core::create(){
     local _user_data_file
     local _network_config_interface _network_config_ipaddress _network_config_gateway4 \
           _network_config_gateway6 _network_config_nameservers _network_config_searchdomains \
-          _network_config_hostname
+          _network_config_hostname _network_config_backend
 
     while getopts d:t:s:i:c:m:Ck:n:u: _opt ; do
         case $_opt in
@@ -199,6 +199,12 @@ core::create(){
     if [ -n "${_network_config}" ]; then
       [ -z "${_enable_cloud_init}" ] && util::err "cloud-init is required for network config. Use -C to enable it."
       core::parse_netconfig "${_network_config}"
+
+      config::get "_network_config_backend" "network0_backend"
+      if [ "${_network_config_backend}" = "slirp" ] && \
+         [ -n "${_network_config_ipaddress}${_network_config_gateway4}${_network_config_gateway6}" ]; then
+          util::warn "static network configuration on a slirp interface must match the slirp subnet and gateway (see bhyve(8)); DHCP is recommended"
+      fi
     fi
 
     # if we're on zfs, make a new filesystem
@@ -277,6 +283,10 @@ core::create_cloud_init(){
     _hostname="${_name}"
 
     mkdir -p "${_cloud_init_dir}"
+
+    # reload the created guest configuration so compile_network_config can
+    # inspect network backend settings (e.g. slirp)
+    config::load "${VM_DS_PATH}/${_name}/${_name}.conf"
 
     if [ -n "${_network_config}" ]; then
         core::compile_network_config > "${_cloud_init_dir}/network-config"
@@ -361,8 +371,10 @@ core::parse_netconfig(){
 # @private
 #
 core::compile_network_config(){
-    local _addr _ipv4_found _ipv6_found
+    local _addr _ipv4_found _ipv6_found _backend
     local _tmpfile=$(mktemp)
+
+    config::get "_backend" "network0_backend"
 
     cat << EOF >> "${_tmpfile}"
 version: 2
@@ -399,7 +411,9 @@ EOF
     fi
 
     # use DHCP and RA if no IPv6 specified
-    if [ -z "${_ipv6_found}" ]; then
+    # bhyve's slirp backend currently has IPv6 disabled, so avoid generating
+    # IPv6 defaults that would make cloud-init wait for unavailable services
+    if [ -z "${_ipv6_found}" ] && [ "${_backend}" != "slirp" ]; then
         echo "    dhcp6: true"  >> ${_tmpfile}
         echo "    accept-ra: true"  >> ${_tmpfile}
     fi
@@ -490,11 +504,12 @@ core::write_img(){
 # @param string _name name of the guest
 #
 core::add(){
-    local _name _device _type _sopt _opt
+    local _name _device _type _sopt _backend _opt
 
-    while getopts d:t:s: _opt; do
+    while getopts d:b:t:s: _opt; do
         case $_opt in
             d) _device=${OPTARG} ;;
+            b) _backend=${OPTARG} ;;
             t) _type=${OPTARG} ;;
             s) _sopt=${OPTARG} ;;
             *) help::show "add" 1;;
@@ -509,8 +524,10 @@ core::add(){
     datastore::get_guest "${_name}" || "${_name} does not appear to be a valid virtual machine"
 
     case "${_device}" in
-        disk)    core::add_disk "${_name}" "${_type}" "${_sopt}" ;;
-        network) core::add_network "${_name}" "${_sopt}" ;;
+        disk)
+            [ -n "${_backend}" ] && util::err "-b can only be used with network devices"
+            core::add_disk "${_name}" "${_type}" "${_sopt}" ;;
+        network) core::add_network "${_name}" "${_sopt}" "${_backend}" ;;
         *)       util::err "device must be one of the following: disk network" ;;
     esac
 }
@@ -579,13 +596,15 @@ core::add_disk(){
 # @private
 # @param string _name name of the guest
 # @param string _switch the switch name for this interface
+# @param optional string _backend the network backend (currently slirp)
 #
 core::add_network(){
     local _name="$1"
     local _switch="$2"
+    local _backend="$3"
     local _num=0 _curr _emulation
 
-    [ -z "${_switch}" ] && help::show "add" 1
+    [ -z "${_switch}" -a -z "${_backend}" ] && help::show "add" 1
 
     config::load "${VM_DS_PATH}/${_name}/${_name}.conf"
 
@@ -599,9 +618,24 @@ core::add_network(){
     # handle no existing network
     : ${_emulation:=virtio-net}
 
+    case "${_backend}" in
+        "")
+            ;;
+        slirp)
+            [ -n "${_switch}" ] && util::err "cannot specify both -s and -b for network"
+            ;;
+        *)
+            util::err "unsupported network backend - '${_backend}'"
+            ;;
+    esac
+
     # update configuration
     config::set "${_name}" "network${_num}_type" "${_emulation}"
-    config::set "${_name}" "network${_num}_switch" "${_switch}" "1"
+    if [ "${_backend}" = "slirp" ]; then
+        config::set "${_name}" "network${_num}_backend" "slirp"
+    else
+        config::set "${_name}" "network${_num}_switch" "${_switch}" "1"
+    fi
     [ $? -eq 0 ] || util::err "errors encountered while updating guest configuration"
 }
 
@@ -846,7 +880,7 @@ core::__start(){
     local _name="$1"
     local _iso="$2"
     local _cpu _memory _disk _guest _loader _console
-    local _tmux_cmd _tmux_name _util _uefi
+    local _tmux_cmd _tmux_name _util _uefi _net_err
 
     [ -z "${_name}" ] && util::usage
 
@@ -875,6 +909,12 @@ core::__start(){
     # check minimum configuration
     if [ -z "${_cpu}" -o -z "${_memory}" ]; then
         echo "  ! incomplete virtual machine configuration"
+        return 1
+    fi
+
+    # validate network configuration before going into background mode
+    if ! vm::validate_networks "_net_err"; then
+        echo "  ! ${_net_err}"
         return 1
     fi
 

@@ -326,12 +326,14 @@ info::guest_disks(){
 #
 info::guest_networking(){
     local _num=0
-    local _int _id _tag _switch _stats _b_in _b_out
+    local _int _id _tag _switch _stats _b_in _b_out _backend _bridge _sopen
     local _INDENT="    "
 
     while true; do
         config::get "_int" "network${_num}_type"
         [ -z "${_int}" ] && break
+
+        config::get "_backend" "network${_num}_backend"
 
         echo ""
         echo "  network-interface"
@@ -339,32 +341,45 @@ info::guest_networking(){
 
         # basic interface config
         info::__output_config "network${_num}_type" "emulation"
-        info::__output_config "network${_num}_switch" "virtual-switch"
+        if [ "${_backend}" = "slirp" ]; then
+            info::__output_config "network${_num}_backend" "backend" "tap"
+            config::get "_sopen" "network${_num}_slirp_open"
+            if [ -z "${_sopen}" ]; then
+                _sopen="yes"
+            fi
+            echo "${_INDENT}slirp-open: ${_sopen}"
+            info::__output_config "network${_num}_slirp_hostfwd" "slirp-hostfwd"
+            info::__output_config "network${_num}_slirp_mtu" "slirp-mtu"
+        else
+            info::__output_config "network${_num}_switch" "virtual-switch"
+        fi
         info::__output_config "network${_num}_mac" "fixed-mac-address"
         info::__output_config "network${_num}_device" "fixed-device"
 
         # if running, try to get some more interface details
         if [ "${_RUN}" = "1" ]; then
-            config::get "_switch" "network${_num}_switch"
+            if [ "${_backend}" != "slirp" ]; then
+                config::get "_switch" "network${_num}_switch"
 
-            _int=$(ifconfig | grep -B1 "vmnet/${_name}/${_num}/" | head -n1 | cut -d' ' -f1,6)
-            _id=${_int%%:*}
-            _tag=$(ifconfig | grep "vmnet/${_name}/${_num}/" | cut -d' ' -f2)
+                _int=$(ifconfig | grep -B1 "vmnet/${_name}/${_num}/" | head -n1 | cut -d' ' -f1,6)
+                _id=${_int%%:*}
+                _tag=$(ifconfig | grep "vmnet/${_name}/${_num}/" | cut -d' ' -f2)
 
-            info::__find_bridge "_bridge" "${_id}"
+                info::__find_bridge "_bridge" "${_id}"
 
-            echo "${_INDENT}active-device: ${_id:--}"
-            echo "${_INDENT}desc: ${_tag:--}"
-            echo "${_INDENT}mtu: ${_int##* }"
-            echo "${_INDENT}bridge: ${_bridge:--}"
+                echo "${_INDENT}active-device: ${_id:--}"
+                echo "${_INDENT}desc: ${_tag:--}"
+                echo "${_INDENT}mtu: ${_int##* }"
+                echo "${_INDENT}bridge: ${_bridge:--}"
 
-            if [ -n "${_id}" ]; then
-                _stats=$(netstat -biI "${_id}" |grep '<Link#' |tail -n1 |awk '{ for (i=NF; i>1; i--) printf("%s ",$i); print $1; }' |awk '{print $2,$5}')
-                _b_in=$(info::__bytes_human "${_stats%% *}")
-                _b_out=$(info::__bytes_human "${_stats##* }")
+                if [ -n "${_id}" ]; then
+                    _stats=$(netstat -biI "${_id}" |grep '<Link#' |tail -n1 |awk '{ for (i=NF; i>1; i--) printf("%s ",$i); print $1; }' |awk '{print $2,$5}')
+                    _b_in=$(info::__bytes_human "${_stats%% *}")
+                    _b_out=$(info::__bytes_human "${_stats##* }")
 
-                echo "${_INDENT}bytes-in: ${_stats%% *} (${_b_in})"
-                echo "${_INDENT}bytes-out: ${_stats##* } (${_b_out})"
+                    echo "${_INDENT}bytes-in: ${_stats%% *} (${_b_in})"
+                    echo "${_INDENT}bytes-out: ${_stats##* } (${_b_out})"
+                fi
             fi
         fi
 
