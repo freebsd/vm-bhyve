@@ -185,6 +185,27 @@ You can view current switch configuration using the list command:
 
     # vm switch list
 
+## User-mode networking (slirp)
+
+vm-bhyve can also use bhyve's slirp user-mode network backend for a guest interface, which requires no host virtual switch, tap device or host network configuration. It provides DHCP/DNS and NAT to the guest. This requires FreeBSD 15.2-RELEASE or later with bhyve slirp support, and the `libslirp` package (`pkg install libslirp`, port `net/libslirp`) installed. If `libslirp` is not installed, starting a guest with a slirp interface fails with an error explaining how to install it.
+
+To use it, set `network0_backend="slirp"` in the guest or template configuration instead of `network0_switch`:
+
+    network0_type="virtio-net"
+    network0_backend="slirp"
+
+Outbound NAT is enabled by default; set `network0_slirp_open="no"` to run in restricted mode. Host port forwarding can be configured with space- or semicolon-separated rules:
+
+    network0_slirp_hostfwd="tcp:127.0.0.1:2222-:22"
+
+Rules use the format `proto:hostaddr:hostport-guestaddr:guestport`; an empty guest address forwards to the first DHCP-assigned guest address. You can also add a slirp interface to an existing guest with:
+
+    # vm add -d network -b slirp guestname
+
+Each slirp interface provides an isolated guest network; guests with slirp interfaces cannot reach each other unless port forwarding is used. Slirp does not currently provide IPv6 service.
+
+When using cloud-init with a slirp interface, keep the generated/persisted MAC address (`networkN_mac`) unchanged since cloud-init's `network-config` matches the interface by MAC. Static `-n ip=...` configuration must use the slirp subnet and gateway; DHCP is recommended. Because cloud-init `seed.iso` is only generated once, remove `$vm_dir/<guest>/seed.iso` if you change network configuration and need it regenerated.
+
 ## Creating virtual machines
 
 Use one of the following command to create a new virtual machine:
@@ -312,6 +333,8 @@ Example:
 
 To edit generated cloud-init configuration files, such as meta-data, network-config and user-data, specify the configuration file for the `vm configure` command.
 Please note that cloud-init typically runs only on the first boot. Any changes made after the first boot does not take effect.
+
+For slirp guests, `network-config` matches the interface by MAC address and slirp has IPv6 disabled, so generated default IPv6 DHCP/RA settings are omitted. Static IP settings passed with `-n` must match the slirp subnet and gateway.
 
 ```
 # vm configure <name> user-data

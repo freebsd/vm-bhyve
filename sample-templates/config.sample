@@ -252,6 +252,49 @@ network0_type="virtio-net"
 #
 network0_switch="public"
 
+# network0_backend
+# Select the host network backend for this interface.
+# An empty value or "tap" uses the normal vm-bhyve virtual switch/tap
+# behaviour. "slirp" uses bhyve's user-mode slirp backend, which provides
+# a NATed network and DHCP/DNS service without needing a host switch or tap
+# interface. network0_switch, network0_device, network0_name and
+# network0_span must not be set when using slirp.
+#
+# Using slirp requires FreeBSD 15.2-RELEASE or later with bhyve slirp
+# support, and the libslirp package (pkg install libslirp, port
+# net/libslirp) to be installed. If libslirp is missing, vm-bhyve
+# reports an error when starting a guest with a slirp interface.
+#
+# Valid Options: "", tap, slirp
+#
+network0_backend=""
+
+# network0_slirp_open
+# bhyve's slirp backend runs in a restricted mode unless open is enabled.
+# The default is yes, which allows the guest to make outbound connections
+# through NAT. Set to no to prevent the guest from accessing external
+# networks (for example when only hostfwd is required).
+#
+# Valid Options: yes, no
+#
+network0_slirp_open="yes"
+
+# network0_slirp_hostfwd
+# Optional host forwarding rules for the slirp backend. Multiple rules can
+# be separated by spaces or semicolons. Each rule must be in the format
+# proto:hostaddr:hostport-guestaddr:guestport, where proto is tcp or udp,
+# and hostaddr/guestaddr may be empty. An empty guestaddr forwards to the
+# first DHCP-assigned guest address.
+#
+# Example: "tcp:127.0.0.1:2222-:22 tcp::8080-10.0.2.15:80"
+#
+network0_slirp_hostfwd=""
+
+# network0_slirp_mtu
+# Optional MTU for the slirp backend. bhyve's default slirp MTU is 2048.
+#
+network0_slirp_mtu=""
+
 # network0_device
 # If you do not want vm-bhyve to create a new interface, but use an existing
 # one, enter the interface name here. This allows you to preconfigure the network

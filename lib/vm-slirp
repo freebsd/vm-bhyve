@@ -1,0 +1,295 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-FileCopyrightText: 2026 vm-bhyve contributors
+
+# check if bhyve slirp backend is available on this host
+#
+# bhyve's slirp backend is only available on FreeBSD 15.2-RELEASE and
+# later. It runs /usr/libexec/bhyve-slirp-helper which dlopen()s
+# libslirp.so.0 from the libslirp package (net/libslirp port).
+#
+# @param optional string _err_var variable to put error message into
+# @return 0 if available
+#
+slirp::supported(){
+    local _err_var="$1"
+    local _ver _lib
+
+    if [ -z "${VERSION_BSD}" ]; then
+        _ver=$(uname -K)
+    else
+        _ver="${VERSION_BSD}"
+    fi
+
+    if [ "${_ver}" -lt 1502000 ]; then
+        if [ -n "${_err_var}" ]; then
+            setvar "${_err_var}" "slirp network backend requires FreeBSD 15.2-RELEASE or later (current: $(uname -sr))"
+        fi
+        return 1
+    fi
+
+    if [ ! -x /usr/libexec/bhyve-slirp-helper ]; then
+        if [ -n "${_err_var}" ]; then
+            setvar "${_err_var}" "slirp network backend requires bhyve slirp support (/usr/libexec/bhyve-slirp-helper not found)"
+        fi
+        return 1
+    fi
+
+    # libslirp is installed by the libslirp package (net/libslirp)
+    if [ -x /sbin/ldconfig ] && \
+        /sbin/ldconfig -r 2>/dev/null | grep -q 'libslirp\.so\.0'; then
+        return 0
+    fi
+    for _lib in /usr/local/lib/libslirp.so.* /usr/lib/libslirp.so.*; do
+        [ -e "${_lib}" ] && return 0
+    done
+
+    if [ -n "${_err_var}" ]; then
+        setvar "${_err_var}" "slirp network backend requires the libslirp package (net/libslirp); install it with 'pkg install libslirp'"
+    fi
+    return 1
+}
+
+# normalize a hostfwd configuration value into a space-separated list
+#
+# `hostfwd` values are space- or semicolon-separated. Using awk avoids pathname
+# expansion and keeps parsing consistent between validation and build_opts.
+#
+# @param string _var variable to put normalized rules into
+# @param string _hostfwd raw hostfwd configuration value
+#
+slirp::__normalize_hostfwd(){
+    local _var="$1"
+    local _hostfwd="$2"
+    local _normalized
+
+    _normalized=$(printf '%s\n' "${_hostfwd}" | \
+        awk '{ gsub(/;/, " "); for (i = 1; i <= NF; i++) printf "%s%s", (i > 1 ? " " : ""), $i }')
+    setvar "${_var}" "${_normalized}"
+}
+
+# validate an IPv4 address or empty address accepted by bhyve hostfwd
+#
+# @param string _addr address to validate (may be empty)
+# @return 0 if valid
+#
+slirp::__validate_addr(){
+    local _addr="$1"
+
+    [ -z "${_addr}" ] && return 0
+
+    echo "${_addr}" | egrep -qs '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || return 1
+    echo "${_addr}" | awk -F. 'NF == 4 { for (i = 1; i <= 4; i++) if ($i + 0 > 255) exit 1; exit 0 } { exit 1 }'
+}
+
+# validate a TCP/UDP port number
+#
+# @param string _port port number to validate
+# @return 0 if valid
+#
+slirp::__validate_port(){
+    local _port="$1"
+
+    echo "${_port}" | egrep -qs '^[0-9]{1,5}$' || return 1
+    echo "${_port}" | awk '{ exit !($1 + 0 >= 0 && $1 + 0 <= 65535) }'
+}
+
+# validate a single hostfwd rule
+#
+# rule format: proto:hostaddr:hostport-guestaddr:guestport
+#
+# @param string _rule hostfwd rule
+# @return 0 if valid
+#
+slirp::__validate_hostfwd(){
+    local _rule="$1"
+    local _host _guest _proto _rest _haddr _hport _gaddr _gport
+
+    case "${_rule}" in
+        *-*) ;;
+        *) return 1 ;;
+    esac
+
+    _host="${_rule%%-*}"
+    _guest="${_rule#*-}"
+
+    # proto:hostaddr:hostport
+    _proto="${_host%%:*}"
+    _rest="${_host#*:}"
+    case "${_rest}" in
+        *:*) ;;
+        *) return 1 ;;
+    esac
+    _haddr="${_rest%:*}"
+    _hport="${_rest##*:}"
+
+    # guestaddr:guestport
+    _gaddr="${_guest%:*}"
+    _gport="${_guest##*:}"
+    [ "${_gaddr}" = "${_guest}" ] && return 1
+
+    case "${_proto}" in
+        tcp|udp) ;;
+        *) return 1 ;;
+    esac
+
+    slirp::__validate_addr "${_haddr}" || return 1
+    slirp::__validate_port "${_hport}" || return 1
+    slirp::__validate_addr "${_gaddr}" || return 1
+    slirp::__validate_port "${_gport}" || return 1
+
+    return 0
+}
+
+# validate slirp configuration for a network interface
+#
+# @param int _num network interface number
+# @param string _err_var variable to put error message into
+# @return 0 if valid
+#
+slirp::validate(){
+    local _num="$1"
+    local _err_var="$2"
+    local _type _switch _device _iname _mac _mtu _hostfwd _rules _rule _fail _noglob
+
+    config::get "_type" "network${_num}_type"
+    if [ -z "${_type}" ]; then
+        setvar "${_err_var}" "network${_num}_type is required for slirp backend"
+        return 1
+    fi
+
+    case "${_type}" in
+        virtio-net|e1000) ;;
+        *)
+            setvar "${_err_var}" "network${_num}_type '${_type}' is not supported with slirp backend"
+            return 1
+            ;;
+    esac
+
+    config::get "_switch" "network${_num}_switch"
+    if [ -n "${_switch}" ]; then
+        setvar "${_err_var}" "network${_num}_switch cannot be used with slirp backend"
+        return 1
+    fi
+
+    config::get "_device" "network${_num}_device"
+    if [ -n "${_device}" ]; then
+        setvar "${_err_var}" "network${_num}_device cannot be used with slirp backend"
+        return 1
+    fi
+
+    config::get "_iname" "network${_num}_name"
+    if [ -n "${_iname}" ]; then
+        setvar "${_err_var}" "network${_num}_name cannot be used with slirp backend"
+        return 1
+    fi
+
+    if config::yesno "network${_num}_span"; then
+        setvar "${_err_var}" "network${_num}_span cannot be used with slirp backend"
+        return 1
+    fi
+
+    config::get "_mac" "network${_num}_mac"
+    if [ -n "${_mac}" ]; then
+        echo "${_mac}" | egrep -qs '^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$' || {
+            setvar "${_err_var}" "invalid mac address '${_mac}' on interface ${_num}"
+            return 1
+        }
+    fi
+
+    config::get "_mtu" "network${_num}_slirp_mtu"
+    if [ -n "${_mtu}" ]; then
+        echo "${_mtu}" | egrep -qs '^[0-9]{1,5}$' || {
+            setvar "${_err_var}" "invalid slirp mtu '${_mtu}' on interface ${_num}"
+            return 1
+        }
+        echo "${_mtu}" | awk '{ exit !($1 + 0 >= 68 && $1 + 0 <= 65535) }' || {
+            setvar "${_err_var}" "invalid slirp mtu '${_mtu}' on interface ${_num}"
+            return 1
+        }
+    fi
+
+    config::get "_hostfwd" "network${_num}_slirp_hostfwd"
+    if [ -n "${_hostfwd}" ]; then
+        slirp::__normalize_hostfwd "_rules" "${_hostfwd}"
+        case "$-" in
+            *f*) _noglob="1" ;;
+        esac
+        set -f
+        for _rule in ${_rules}; do
+            if ! slirp::__validate_hostfwd "${_rule}"; then
+                _fail="${_rule}"
+                break
+            fi
+        done
+        [ -z "${_noglob}" ] && set +f
+        if [ -n "${_fail}" ]; then
+            setvar "${_err_var}" "invalid slirp hostfwd rule '${_fail}' on interface ${_num}"
+            return 1
+        fi
+    fi
+
+    return 0
+}
+
+# build the bhyve backend options string for a slirp interface
+#
+# @param string _var variable to put options into
+# @param int _num network interface number
+# @param optional string _mac MAC address, read from networkN_mac if empty
+#
+slirp::build_opts(){
+    local _var="$1"
+    local _num="$2"
+    local _mac="$3"
+    local _open _hostfwd _mtu _rules _build
+
+    if [ -z "${_mac}" ]; then
+        config::get "_mac" "network${_num}_mac"
+    fi
+
+    _build="slirp"
+
+    # bhyve's slirp backend is restricted unless "open" is specified.
+    # default to open so that NAT outbound connectivity works out of the box
+    config::get "_open" "network${_num}_slirp_open"
+    [ -z "${_open}" ] && _open="yes"
+    util::yesno "${_open}" && _build="${_build},open"
+
+    config::get "_hostfwd" "network${_num}_slirp_hostfwd"
+    if [ -n "${_hostfwd}" ]; then
+        slirp::__normalize_hostfwd "_rules" "${_hostfwd}"
+        if [ -n "${_rules}" ]; then
+            _rules=$(printf '%s\n' "${_rules}" | tr ' ' ';')
+            _build="${_build},hostfwd=${_rules}"
+        fi
+    fi
+
+    if [ -n "${_mac}" ]; then
+        _build="${_build},mac=${_mac}"
+    fi
+
+    config::get "_mtu" "network${_num}_slirp_mtu"
+    if [ -n "${_mtu}" ]; then
+        _build="${_build},mtu=${_mtu}"
+    fi
+
+    setvar "${_var}" "${_build}"
+}
+
+# create a slirp network device for a guest
+# relies on variables set in the main vm::run function
+#
+# @modifies _func _devices
+#
+slirp::provision(){
+    local _mac _opts
+
+    config::get "_mac" "network${_num}_mac"
+    [ -z "${_mac}" ] && vm::generate_static_mac
+
+    slirp::build_opts "_opts" "${_num}" "${_mac}"
+    util::log "guest" "${_name}" "initialising slirp network device ${_num}"
+    _devices="${_devices} -s ${_bus}:${_slot}:${_func},${_emulation},${_opts}"
+    _func=$((_func + 1))
+}

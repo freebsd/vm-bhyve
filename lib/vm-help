@@ -193,15 +193,20 @@ Options:
 _hs_add="
 Usage:
     vm add -d <disk|network> -s <size|switch> [-t <zvol|sparse-zvol|file>]
+    vm add -d network -b slirp
 
 Options:
     -d <device-type>    Device type: disk|network
     -s <size|switch>    Size of disk or virtual switch to connect to
+    -b <backend>        Network backend: slirp (network devices only; cannot
+                        be combined with -s). Slirp options are configured in
+                        the guest with networkN_slirp_open, hostfwd and mtu.
     -t <disk-type>      Disk type: zvol|sparse-zvol|file (default: file)
 
 Examples:
     vm add -d disk -s 30G -t file
     vm add -d network -s public
+    vm add -d network -b slirp
 "
 
 #------------------------------------------------------------------------------
