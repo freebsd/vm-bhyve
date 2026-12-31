@@ -470,13 +470,14 @@ switch::provision(){
     config::get "_switch" "network${_num}_switch"
     config::get "_mac" "network${_num}_mac"
 
-    # set a static mac if we don't have one
-    [ -z "${_mac}" ] && vm::generate_static_mac
-
     switch::type "_type" "${_switch}"
 
     case "${_type}" in
-        vale)       switch::vale::provision ;;
+        vale)
+            # VALE uses the MAC address to derive a unique port identifier.
+            [ -z "${_mac}" ] && vm::generate_static_mac
+            switch::vale::provision
+            ;;
         netgraph)   switch::netgraph::provision ;;
         vlanfilter) switch::vlanfilter::provision ;;
         manual)     switch::manual::provision ;;
